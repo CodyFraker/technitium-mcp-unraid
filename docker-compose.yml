@@ -1,0 +1,45 @@
+services:
+  technitium-mcp:
+    image: ${IMAGE:-ghcr.io/codyfraker/technitium-mcp-unraid:latest}
+    container_name: technitium-mcp
+    restart: unless-stopped
+    ports:
+      - "${MCP_HOST_PORT:-3000}:3000"
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: "3000"
+      MCP_HTTP_PATH: ${MCP_HTTP_PATH:-/mcp}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      TECHNITIUM_URL: ${TECHNITIUM_URL:?set TECHNITIUM_URL in .env}
+      TECHNITIUM_USER: ${TECHNITIUM_USER:-admin}
+      TECHNITIUM_READONLY: ${TECHNITIUM_READONLY:-false}
+      TECHNITIUM_ALLOW_HTTP: ${TECHNITIUM_ALLOW_HTTP:-true}
+      TECHNITIUM_TOKEN_FILE: /run/secrets/technitium-token
+    volumes:
+      - ${TECHNITIUM_TOKEN_FILE:-./secrets/technitium-token}:/run/secrets/technitium-token:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Uncomment to auto-pull new images from GHCR on your Pis / Unraid host.
+  # watchtower:
+  #   image: containrrr/watchtower
+  #   restart: unless-stopped
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock
+  #   environment:
+  #     WATCHTOWER_POLL_INTERVAL: 300
+  #     WATCHTOWER_CLEANUP: "true"
+  #     WATCHTOWER_INCLUDE_STOPPED: "false"

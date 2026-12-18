@@ -1,0 +1,57 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: rosschurchill/technitium-mcp-secure
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge upstream main
+        id: merge
+        run: |
+          set -euo pipefail
+          git fetch "https://github.com/${UPSTREAM_REPO}.git" "${UPSTREAM_BRANCH}"
+          BEFORE="$(git rev-parse HEAD)"
+          if git merge --no-edit "FETCH_HEAD" -m "chore: merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"; then
+            AFTER="$(git rev-parse HEAD)"
+            if [ "${BEFORE}" = "${AFTER}" ]; then
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              echo "Upstream already up to date."
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            git merge --abort
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Merge conflict with upstream. Resolve locally and push."
+            exit 1
+          fi
+
+      - name: Push
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin HEAD:main

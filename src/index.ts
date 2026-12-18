@@ -1,144 +1,131 @@
 #!/usr/bin/env node
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { Request, Response } from "express";
 import { loadConfig } from "./config.js";
-import { TechnitiumClient } from "./client.js";
-import { getAllTools } from "./tools/index.js";
 import { audit } from "./audit.js";
-import { RateLimiter } from "./rate-limit.js";
-import { sanitizeError, sanitizeResponse, maskUrl } from "./sanitize.js";
+import { sanitizeError, maskUrl } from "./sanitize.js";
+import {
+  VERSION,
+  createTechnitiumMcpRuntime,
+} from "./create-server.js";
 
-const VERSION = "1.2.4";
-
-async function main(): Promise<void> {
-  const config = loadConfig();
-  const client = new TechnitiumClient(config);
-  const allTools = getAllTools(client);
-
-  // Filter out write tools in readonly mode
-  const tools = config.readonly
-    ? allTools.filter((t) => t.readonly)
-    : allTools;
-
-  if (config.readonly) {
-    audit.logSecurity(
-      "readonly_mode",
-      `Exposing ${tools.length} of ${allTools.length} tools (write tools hidden)`
-    );
-  }
-
-  const toolMap = new Map(tools.map((t) => [t.definition.name, t]));
-  const rateLimiter = new RateLimiter();
-
-  const server = new Server(
-    { name: "technitium-mcp", version: VERSION },
-    { capabilities: { tools: {} } }
+function mcpMethodNotAllowed(_req: Request, res: Response): void {
+  res.writeHead(405).end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Method not allowed." },
+      id: null,
+    })
   );
+}
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: tools.map((t) => t.definition),
-  }));
-
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    const tool = toolMap.get(name);
-
-    if (!tool) {
-      return {
-        content: [
-          { type: "text" as const, text: JSON.stringify({ error: `Unknown tool: ${name}` }) },
-        ],
-        isError: true,
-      };
-    }
-
-    // Rate limit check
-    const rateCheck = rateLimiter.check(name);
-    if (!rateCheck.allowed) {
-      audit.logSecurity("rate_limited", `Tool ${name} rate limited`);
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({
-              error: "Rate limited",
-              retryAfterMs: rateCheck.retryAfterMs,
-            }),
-          },
-        ],
-        isError: true,
-      };
-    }
-
-    const startTime = Date.now();
-
-    try {
-      const rawResult = await tool.handler((args || {}) as Record<string, unknown>);
-
-      // Sanitize the response
-      let sanitized: string;
-      try {
-        const parsed = JSON.parse(rawResult);
-        sanitized = JSON.stringify(sanitizeResponse(parsed), null, 2);
-      } catch {
-        sanitized = rawResult;
-      }
-
-      audit.logToolCall(
-        name,
-        (args || {}) as Record<string, unknown>,
-        "success",
-        Date.now() - startTime
-      );
-
-      return {
-        content: [{ type: "text" as const, text: sanitized }],
-      };
-    } catch (error) {
-      const rawMessage = error instanceof Error ? error.message : String(error);
-      const message = sanitizeError(rawMessage);
-
-      audit.logToolCall(
-        name,
-        (args || {}) as Record<string, unknown>,
-        "error",
-        Date.now() - startTime,
-        message
-      );
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({ error: message }),
-          },
-        ],
-        isError: true,
-      };
-    }
-  });
+async function runStdio(): Promise<void> {
+  const config = loadConfig();
+  const runtime = createTechnitiumMcpRuntime(config);
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     audit.logShutdown(signal);
-    client.clearToken();
-    await server.close();
+    await runtime.close();
     process.exit(0);
   };
 
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
   const transport = new StdioServerTransport();
   audit.logStartup(VERSION, maskUrl(config.url));
-  await server.connect(transport);
+  await runtime.server.connect(transport);
+}
+
+async function runHttp(): Promise<void> {
+  const config = loadConfig();
+  const host = process.env.MCP_HTTP_HOST ?? "0.0.0.0";
+  const port = Number(process.env.MCP_HTTP_PORT ?? "3000");
+  const mcpPath = process.env.MCP_HTTP_PATH ?? "/mcp";
+  const allowedHosts = process.env.MCP_ALLOWED_HOSTS
+    ?.split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  const app = createMcpExpressApp({ host, allowedHosts });
+
+  app.get("/health", (_req, res) => {
+    res.status(200).json({ ok: true, version: VERSION });
+  });
+
+  app.post(mcpPath, async (req, res) => {
+    const runtime = createTechnitiumMcpRuntime(config);
+    try {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      await runtime.server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+      res.on("close", () => {
+        void transport.close();
+        void runtime.close();
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      audit.logSecurity("http_request_error", sanitizeError(message));
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  });
+
+  app.get(mcpPath, mcpMethodNotAllowed);
+  app.delete(mcpPath, mcpMethodNotAllowed);
+
+  await new Promise<void>((resolve, reject) => {
+    const listener = app.listen(port, host, (error?: Error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      audit.logStartup(VERSION, maskUrl(config.url));
+      audit.logSecurity(
+        "http_listen",
+        `MCP HTTP on ${host}:${port}${mcpPath}`
+      );
+      resolve();
+    });
+
+    const shutdown = async (signal: string) => {
+      audit.logShutdown(signal);
+      await new Promise<void>((closeResolve) => {
+        listener.close(() => closeResolve());
+      });
+      process.exit(0);
+    };
+
+    process.on("SIGINT", () => void shutdown("SIGINT"));
+    process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  });
+}
+
+async function main(): Promise<void> {
+  const transportMode = (process.env.MCP_TRANSPORT ?? "stdio").toLowerCase();
+  if (transportMode === "http") {
+    await runHttp();
+    return;
+  }
+  if (transportMode !== "stdio") {
+    throw new Error(
+      `Invalid MCP_TRANSPORT="${process.env.MCP_TRANSPORT}" (use "stdio" or "http")`
+    );
+  }
+  await runStdio();
 }
 
 main().catch((error) => {
